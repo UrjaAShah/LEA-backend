@@ -1,0 +1,13 @@
+{
+  "_help": "Bank-specific settings for LEA-backend. leaDesk.visibleToRoles: the staff roles that may open the LEA desk and use /api/lea. Roles: branch_staff, branch_manager, circle_office, aml_central, analyst, investigator. Restart the backend after editing.",
+  "leaDesk": {
+    "visibleToRoles": [
+      "branch_staff",
+      "branch_manager",
+      "circle_office",
+      "aml_central",
+      "analyst",
+      "investigator"
+    ]
+  }
+}

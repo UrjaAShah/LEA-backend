@@ -1,0 +1,242 @@
+// LEA desk: mails from law enforcement authorities, their stored files, the bank's replies and
+// an add-only audit trail; plus the staff accounts that sign in to the desk.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ── Staff accounts ────────────────────────────────────────────────
+
+enum UserRole {
+  branch_staff
+  branch_manager
+  circle_office
+  aml_central
+  analyst
+  investigator
+}
+
+model User {
+  id           String   @id @default(uuid())
+  username     String   @unique
+  email        String   @unique
+  passwordHash String   @map("password") // bcrypt hash
+  name         String
+  isActive     Boolean  @default(true)
+  role         UserRole
+  branchCode   String?
+  branchName   String?
+  circleCode   String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  refreshTokens  RefreshToken[]
+  leaReplies     LeaOutgoingMail[]
+  leaAuditEvents LeaAuditEvent[]
+
+  @@map("users")
+}
+
+// Refresh tokens, stored as SHA-256(token), never plaintext. No expiresAt column: the JWT's signed
+// exp claim is the only expiry; this row only says the token has not been revoked. Stale rows are
+// pruned at the user's next login.
+model RefreshToken {
+  id        String   @id @default(uuid())
+  tokenHash String   @unique
+  createdAt DateTime @default(now())
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+// ── LEA desk ──────────────────────────────────────────────────────
+
+enum LeaNoReplyReason {
+  SPAM // ads, newsletters, alerts
+  SUSPECTED_FAKE // claims to be an authority but looks forged
+  NOT_FROM_AUTHORITY // a real mail, but not from an authority (customer, vendor)
+  NO_ACTION_NEEDED // from an authority, needs no reply (acknowledgement, thank-you)
+  OTHER // anything else; classifierReason explains
+}
+
+enum LeaFileStatus {
+  SAVED // stored in the folder or Google Drive
+  SKIPPED // not stored: the mail was marked "no" (incoming files only)
+  FAILED // could not be stored; tried again
+}
+
+enum LeaStorageProvider {
+  GDRIVE // Google Drive of the LEA mailbox account
+  FOLDER // a folder (the bank's file share later)
+}
+
+enum LeaReplyStatus {
+  DRAFT // prepared, not sent; staff can edit it
+  SENT // sent to the authority; locked
+  FAILED // the send failed; can be tried again
+}
+
+enum LeaActorType {
+  SYSTEM // mail reader, storage
+  MODEL // the model (Claude now, the bank's own model later)
+  USER // a signed-in staff member
+}
+
+enum LeaAuditEventType {
+  MAIL_RECEIVED
+  FILE_SAVED
+  FILE_SAVE_FAILED
+  SCREENED // the model answered yes/no
+  SCREEN_FAILED // the model could not answer
+  MAIL_VIEWED
+  FILE_OPENED
+  QUERY_RUN // a query the model ran: SQL and row count, never the data
+  DRAFT_CREATED
+  DRAFT_EDITED
+  DRAFT_REGENERATED // the old draft is kept in "before"
+  REPLY_SENT
+  REPLY_SEND_FAILED
+}
+
+// lea_audit_events refuses deletes. Files live in a folder or Google Drive; rows keep the path.
+
+// One row per mail received, spam included. The reader saves it and moves the mail out of the
+// inbox to a label, so it is never read twice.
+model LeaIncomingMail {
+  id               String            @id @default(uuid())
+  messageId        String?           @unique // Message-ID header; stops the same mail being saved twice
+  references       String[]          @default([]) // References header: threads our reply, links follow-ups to the earlier case
+  fromName         String
+  fromEmail        String // the reply goes here (never to a Reply-To address)
+  to               String
+  cc               String?
+  subject          String
+  body             String // plain text; HTML-only mails are converted to text
+  bodyHtml         String? // HTML body as received
+  headers          Json              @default("[]") // every header in order: [{ name, value }]
+  receivedAt       DateTime // Date header of the mail (the mailbox arrival time if missing)
+  // The mail screen (a pluggable classifier, Claude for now) decides whether a reply is needed
+  replyNeeded      Boolean? // true = genuine authority request, false = don't reply, null = not checked yet
+  noReplyReason    LeaNoReplyReason? // only when replyNeeded is false
+  classifierReason String? // the classifier's reason, in its own words
+  createdAt        DateTime          @default(now()) // when the reader saved it
+  updatedAt        DateTime          @updatedAt
+
+  files       LeaIncomingMailFile[]
+  reply       LeaOutgoingMail?
+  auditEvents LeaAuditEvent[]
+
+  @@index([receivedAt])
+  @@map("lea_incoming_mails")
+}
+
+// One row per file received: position 0 is the whole mail (original.eml), 1..n the attachments
+model LeaIncomingMailFile {
+  id              String              @id @default(uuid()) // also the file's name in storage
+  incomingMailId  String
+  incomingMail    LeaIncomingMail     @relation(fields: [incomingMailId], references: [id], onDelete: Restrict)
+  position        Int // 0 = original.eml, 1, 2, 3... = attachments
+  fileName        String // name as sent, or original.eml
+  contentType     String
+  sizeBytes       Int
+  storageStatus   LeaFileStatus
+  storageProvider LeaStorageProvider? // empty unless SAVED
+  storagePath     String? // full path, e.g. D:\LEA\incoming\2026-12-22\<mail id>\<id>.pdf
+  storageFileId   String? // Google Drive file ID (empty for a folder)
+  storageUrl      String? // Google Drive link (empty for a folder)
+  storageError    String? // why saving failed
+  savedAt         DateTime?
+  createdAt       DateTime            @default(now())
+
+  auditEvents LeaAuditEvent[]
+
+  @@unique([incomingMailId, position])
+  @@map("lea_incoming_mail_files")
+}
+
+// The bank's reply: at most one per incoming mail. Locked once SENT.
+model LeaOutgoingMail {
+  id             String          @id @default(uuid())
+  incomingMailId String          @unique // one reply per mail
+  incomingMail   LeaIncomingMail @relation(fields: [incomingMailId], references: [id], onDelete: Restrict)
+  status         LeaReplyStatus  @default(DRAFT)
+  messageId      String?         @unique // our Message-ID, set when sent
+  fromEmail      String // the LEA mailbox it was sent from
+  to             String // the incoming fromEmail
+  cc             String? // empty unless staff add addresses
+  subject        String // "Re: " + the incoming subject
+  body           String // the reply text as sent, after staff edits
+  sqlQueries     String[]        @default([]) // every query the model ran to pull the data, in order
+  sentById       String?
+  sentBy         User?           @relation(fields: [sentById], references: [id], onDelete: SetNull) // SetNull: deleting a user keeps the reply
+  sentAt         DateTime?
+  createdAt      DateTime        @default(now()) // when the draft was made
+  updatedAt      DateTime        @updatedAt
+
+  files       LeaOutgoingMailFile[]
+  auditEvents LeaAuditEvent[]
+
+  @@map("lea_outgoing_mails")
+}
+
+// One row per file sent with a reply, e.g. the Excel statement
+model LeaOutgoingMailFile {
+  id              String              @id @default(uuid()) // also the file's name in storage
+  outgoingMailId  String
+  outgoingMail    LeaOutgoingMail     @relation(fields: [outgoingMailId], references: [id], onDelete: Restrict)
+  position        Int // 1, 2, 3... in the order attached
+  fileName        String // the name the authority sees
+  contentType     String
+  sizeBytes       Int
+  storageStatus   LeaFileStatus // SAVED or FAILED
+  storageProvider LeaStorageProvider?
+  storagePath     String? // full path, e.g. D:\LEA\outgoing\2026-12-22\<mail id>\<id>.xlsx
+  storageFileId   String? // Google Drive file ID
+  storageUrl      String? // Google Drive link
+  storageError    String? // why saving failed
+  savedAt         DateTime?
+  createdAt       DateTime            @default(now())
+
+  auditEvents LeaAuditEvent[]
+
+  @@unique([outgoingMailId, position])
+  @@map("lea_outgoing_mail_files")
+}
+
+// One row per step on a mail: who or what did it, when, and what changed. Rows are only ever
+// added: a database trigger (in the migration, not managed by Prisma) refuses UPDATE, DELETE and
+// TRUNCATE, except the foreign keys emptying userId / incomingFileId / outgoingFileId when that
+// user or file row is deleted. So hash must not cover those three columns.
+model LeaAuditEvent {
+  id             String               @id @default(uuid())
+  occurredAt     DateTime             @default(now())
+  event          LeaAuditEventType
+  actorType      LeaActorType
+  userId         String? // only for USER
+  user           User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
+  actorName      String // staff name, model name or "mail reader"; kept if the user is deleted
+  incomingMailId String // every step belongs to one mail
+  incomingMail   LeaIncomingMail      @relation(fields: [incomingMailId], references: [id], onDelete: Restrict)
+  outgoingMailId String?
+  outgoingMail   LeaOutgoingMail?     @relation(fields: [outgoingMailId], references: [id], onDelete: Restrict)
+  incomingFileId String?
+  incomingFile   LeaIncomingMailFile? @relation(fields: [incomingFileId], references: [id], onDelete: SetNull)
+  outgoingFileId String?
+  outgoingFile   LeaOutgoingMailFile? @relation(fields: [outgoingFileId], references: [id], onDelete: SetNull)
+  before         Json? // values before the change, e.g. the draft text before an edit
+  after          Json? // values after, e.g. the model's answer, or a query and its row count
+  ipAddress      String? // only for USER
+  prevHash       String?              @db.VarChar(64) // the previous row's hash (empty for the first row)
+  hash           String               @db.VarChar(64) // SHA-256 of this row together with prevHash
+
+  @@index([incomingMailId, occurredAt])
+  @@map("lea_audit_events")
+}
