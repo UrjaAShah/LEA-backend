@@ -118,3 +118,23 @@ describe('parseLeaMail', () => {
     expect(first.attachments).toEqual([]);
   });
 });
+
+describe('threads', () => {
+  it('adds In-Reply-To to the references when the mail has no References header', async () => {
+    const raw = Buffer.from([
+      'From: SI X <x@police.example>', 'To: lea@bank.example', 'Subject: Re: Notice', 'Message-ID: <r1@police.example>',
+      'In-Reply-To: <notice@police.example>', 'Date: Mon, 21 Dec 2026 10:00:00 +0530', '', 'Reminder.',
+    ].join('\r\n'));
+    const mail = await parseLeaMail(raw);
+    expect(mail.references).toEqual(['<notice@police.example>']);
+  });
+
+  it('does not add In-Reply-To twice', async () => {
+    const raw = Buffer.from([
+      'From: SI X <x@police.example>', 'To: lea@bank.example', 'Subject: Re: Notice', 'Message-ID: <r2@police.example>',
+      'References: <notice@police.example> <r1@police.example>', 'In-Reply-To: <r1@police.example>', 'Date: Mon, 21 Dec 2026 10:00:00 +0530', '', 'Second reminder.',
+    ].join('\r\n'));
+    const mail = await parseLeaMail(raw);
+    expect(mail.references).toEqual(['<notice@police.example>', '<r1@police.example>']);
+  });
+});

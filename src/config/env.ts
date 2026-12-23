@@ -54,6 +54,21 @@ const envSchema = z.object({
   LEA_GDRIVE_REFRESH_TOKEN: z.string().default(''),
   // Top folder in "My Drive" for LEA files
   LEA_GDRIVE_FOLDER: z.string().default('LEA'),
+
+  // Draft replies ("Prepare reply" on the desk). The model reads the mail and its attachments and
+  // writes SQL; the queries run against the bank's data through LEA_BANK_DATABASE_URL, a login
+  // that can only read (lea_bank_reader on the mock bank, see LEA-database/mock-bank). The model
+  // gets back row counts only; the rows go straight into one Excel file per item, stored under
+  // LEA/outgoing/<date>/<mail id>/.
+  LEA_BANK_DATABASE_URL: z.string().default(''),
+  LEA_BANK_NAME: z.string().default('Eyoris Bank'),
+  LEA_REPLY_MODEL: z.string().default('claude-opus-5-5'),
+  // Address the reply is sent from (empty: the LEA mailbox, LEA_IMAP_USER)
+  LEA_REPLY_FROM: z.string().default(''),
+  // A query returning more rows than this is refused (ask for a narrower period)
+  LEA_REPLY_MAX_ROWS: z.string().default('100000'),
+  // Most queries the model may run for one reply
+  LEA_REPLY_MAX_QUERIES: z.string().default('25'),
 });
 
 const result = envSchema.safeParse(process.env);

@@ -9,7 +9,8 @@ import logger from '../config/logger';
 import { checkInbox, inboxStatus } from '../services/lea/leaInbox.service';
 import { storageStatus } from '../services/lea/fileStore';
 import { listMails, openMail, openMailFile, type Viewer } from '../services/lea/leaMail.service';
-import type { LeaDeskStatus } from '../types/lea';
+import { openReplyFile, prepareReply, replyReadiness, replyView } from '../services/lea/leaReply.service';
+import type { LeaDeskStatus, LeaMail } from '../types/lea';
 
 // LEA desk API, mounted at /api/lea. Who may use it is set in bank.config.json
 // (leaDesk.visibleToRoles); /status tells the frontend whether to show the LEA tab at all.
@@ -18,6 +19,8 @@ import type { LeaDeskStatus } from '../types/lea';
 //   GET  /mails                       every mail, newest first, without bodies
 //   GET  /mails/:id                   one mail with its body and files (recorded: MAIL_VIEWED)
 //   GET  /mails/:id/files/:fileId     download a stored file (recorded: FILE_OPENED)
+//   POST /mails/:id/reply             prepare (or prepare again) the draft reply: queries + Excel files
+//   GET  /mails/:id/reply/files/:fileId  download a reply file (recorded: FILE_OPENED)
 //   POST /inbox/check                 take new mail from the mailbox now
 
 const router = Router();
@@ -27,7 +30,7 @@ router.get('/status', (req: Request, res: Response) => {
   if (!canViewLeaDesk(req.user!.role)) {
     return res.json(success<LeaDeskStatus>({ canView: false }));
   }
-  res.json(success<LeaDeskStatus>({ canView: true, inbox: inboxStatus(), storage: storageStatus(), classifier: env.LEA_CLASSIFIER }));
+  res.json(success<LeaDeskStatus>({ canView: true, inbox: inboxStatus(), storage: storageStatus(), classifier: env.LEA_CLASSIFIER, reply: replyReadiness() }));
 });
 
 router.use((req: Request, res: Response, next: NextFunction) => {
@@ -48,7 +51,8 @@ router.get('/mails', asyncHandler(async (_req: Request, res: Response) => {
 }));
 
 router.get('/mails/:id', asyncHandler(async (req: Request, res: Response) => {
-  res.json(success(await openMail(req.params.id, viewerOf(req))));
+  const mail = await openMail(req.params.id, viewerOf(req));
+  res.json(success<LeaMail>({ ...mail, reply: await replyView(mail.id) }));
 }));
 
 router.get('/mails/:id/files/:fileId', asyncHandler(async (req: Request, res: Response) => {
@@ -59,6 +63,21 @@ router.get('/mails/:id/files/:fileId', asyncHandler(async (req: Request, res: Re
   res.setHeader('Cache-Control', 'no-store');
   pipeline(file.stream, res, (err) => {
     if (err) logger.warn({ fileId: req.params.fileId, reason: err.message }, '[lea] file download interrupted');
+  });
+}));
+
+// Can take a minute or two: the model reads the mail, then writes and checks its queries
+router.post('/mails/:id/reply', asyncHandler(async (req: Request, res: Response) => {
+  res.json(success(await prepareReply(req.params.id, viewerOf(req))));
+}));
+
+router.get('/mails/:id/reply/files/:fileId', asyncHandler(async (req: Request, res: Response) => {
+  const file = await openReplyFile(req.params.id, req.params.fileId, viewerOf(req));
+  res.setHeader('Content-Type', file.contentType);
+  res.setHeader('Content-Disposition', attachmentHeader(file.fileName));
+  res.setHeader('Cache-Control', 'no-store');
+  pipeline(file.stream, res, (err) => {
+    if (err) logger.warn({ fileId: req.params.fileId, reason: err.message }, '[lea] reply file download interrupted');
   });
 }));
 

@@ -22,17 +22,24 @@ jest.mock('../src/config/database', () => ({
   },
 }));
 jest.mock('../src/services/lea/leaAudit.service', () => ({ recordLeaEvent: jest.fn(), appendLeaEvent: jest.fn(), MAIL_READER: 'mail reader' }));
+jest.mock('../src/services/lea/leaReply.service', () => ({ prepareReply: jest.fn(), replyView: jest.fn(), openReplyFile: jest.fn(), replyReadiness: jest.fn() }));
 
 import type { AddressInfo } from 'net';
 import type { Server } from 'http';
 import * as jwt from 'jsonwebtoken';
 import { db } from '../src/config/database';
+import { Readable } from 'stream';
 import { recordLeaEvent } from '../src/services/lea/leaAudit.service';
+import { openReplyFile, prepareReply, replyReadiness, replyView } from '../src/services/lea/leaReply.service';
 import { createApp } from '../src/server';
 
 const mails = (db as unknown as { leaIncomingMail: Record<string, jest.Mock> }).leaIncomingMail;
 const files = (db as unknown as { leaIncomingMailFile: Record<string, jest.Mock> }).leaIncomingMailFile;
 const record = recordLeaEvent as jest.Mock;
+const prepare = prepareReply as jest.Mock;
+const view = replyView as jest.Mock;
+const openReply = openReplyFile as jest.Mock;
+const readiness = replyReadiness as jest.Mock;
 
 const token = (role: string) =>
   jwt.sign({ userId: 'user-1', role, branchCode: 'HO', name: 'Test Officer' }, process.env.JWT_SECRET!, { expiresIn: '1h' });
@@ -53,7 +60,17 @@ afterAll(async () => {
 beforeEach(() => {
   jest.resetAllMocks();
   record.mockResolvedValue('event-id');
+  view.mockResolvedValue(null);
+  mails.findMany.mockResolvedValue([]);
+  readiness.mockReturnValue({ ready: false, problem: 'LEA_BANK_DATABASE_URL is not set', model: 'claude:claude-opus-5-5' });
 });
+
+const DRAFT = {
+  id: 'r1', status: 'DRAFT', fromEmail: 'test@eyoris.com', to: 'x@police.example', cc: null, subject: 'Re: s', body: 'To,\nThe Inspector...',
+  theirReference: 'FIR 1/2026', preparedBy: 'Test Officer', preparedAt: '2026-12-23T10:00:00.000Z', model: 'claude:claude-opus-5-5',
+  files: [{ id: 'of1', name: 'Statement.xlsx', contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', size: 9000, status: 'SAVED' }],
+  queries: [{ id: 'Q1', purpose: 'Item 1: statement', sql: 'SELECT 1', rowCount: 12, error: null, fileName: 'Statement.xlsx' }],
+};
 
 const call = async (method: string, url: string, role: string | null) => {
   const res = await fetch(`${base}${url}`, { method, headers: role ? { Authorization: `Bearer ${token(role)}` } : {} });
@@ -91,8 +108,8 @@ it('refuses the mail routes to roles outside bank.config.json', async () => {
 
 it('lists every mail with its reply answer', async () => {
   mails.findMany.mockResolvedValue([
-    { id: 'a', fromName: 'Insp. R. Deshmukh', fromEmail: 'insp@police.example', subject: 'Notice', receivedAt: new Date('2026-12-10T05:50:00Z'), replyNeeded: true, noReplyReason: null, _count: { files: 1 } },
-    { id: 'b', fromName: 'News', fromEmail: 'news@shop.example', subject: 'Sale', receivedAt: new Date('2026-12-09T05:50:00Z'), replyNeeded: false, noReplyReason: 'SPAM', _count: { files: 0 } },
+    { id: 'a', messageId: '<a@police>', references: [], fromName: 'Insp. R. Deshmukh', fromEmail: 'insp@police.example', subject: 'Notice', receivedAt: new Date('2026-12-10T05:50:00Z'), replyNeeded: true, noReplyReason: null, _count: { files: 1 } },
+    { id: 'b', messageId: '<b@shop>', references: [], fromName: 'News', fromEmail: 'news@shop.example', subject: 'Sale', receivedAt: new Date('2026-12-09T05:50:00Z'), replyNeeded: false, noReplyReason: 'SPAM', _count: { files: 0 } },
   ]);
 
   const { status, body } = await call('GET', '/api/lea/mails', 'investigator');
@@ -104,13 +121,13 @@ it('lists every mail with its reply answer', async () => {
 it('opening a mail records the officer who opened it', async () => {
   mails.findUnique.mockResolvedValue({
     id: 'a', fromName: 'x', fromEmail: 'x@police.example', to: 'test@eyoris.com', cc: null, subject: 's', body: 'b',
-    receivedAt: new Date('2026-12-10T05:50:00Z'), replyNeeded: true, noReplyReason: null, classifierReason: 'Police notice.', files: [],
+    receivedAt: new Date('2026-12-10T05:50:00Z'), replyNeeded: true, noReplyReason: null, classifierReason: 'Police notice.', files: [], messageId: '<a@police>', references: [],
   });
 
   const { status, body } = await call('GET', '/api/lea/mails/a', 'aml_central');
 
   expect(status).toBe(200);
-  expect(body.data).toMatchObject({ id: 'a', body: 'b', attachments: [], original: null });
+  expect(body.data).toMatchObject({ id: 'a', body: 'b', attachments: [], original: null, reply: null, replyStatus: null, thread: [], threadSize: 1, followUp: false });
   expect(record).toHaveBeenCalledWith(expect.objectContaining({ event: 'MAIL_VIEWED', userId: 'user-1', actorName: 'Test Officer', incomingMailId: 'a' }));
 });
 
@@ -137,6 +154,60 @@ it('downloads a stored file as an attachment, never inline', async () => {
   expect(res.headers.get('content-disposition')).toBe(`attachment; filename="_____ _94_.pdf"; filename*=UTF-8''${encodeURIComponent('नोटिस "94".pdf')}`);
   expect(res.headers.get('x-content-type-options')).toBe('nosniff');
   expect(record).toHaveBeenCalledWith(expect.objectContaining({ event: 'FILE_OPENED', incomingFileId: 'f1' }));
+});
+
+it('/status says whether a reply can be prepared', async () => {
+  const { body } = await call('GET', '/api/lea/status', 'aml_central');
+  expect(body.data.reply).toEqual({ ready: false, problem: 'LEA_BANK_DATABASE_URL is not set', model: 'claude:claude-opus-5-5' });
+});
+
+it('opening a mail includes its draft reply', async () => {
+  mails.findUnique.mockResolvedValue({
+    id: 'a', fromName: 'x', fromEmail: 'x@police.example', to: 'test@eyoris.com', cc: null, subject: 's', body: 'b',
+    receivedAt: new Date('2026-12-10T05:50:00Z'), replyNeeded: true, noReplyReason: null, classifierReason: null, files: [], reply: { status: 'DRAFT' }, messageId: '<a@police>', references: [],
+  });
+  view.mockResolvedValue(DRAFT);
+
+  const { body } = await call('GET', '/api/lea/mails/a', 'aml_central');
+
+  expect(body.data.replyStatus).toBe('DRAFT');
+  expect(body.data.reply).toEqual(DRAFT);
+  expect(view).toHaveBeenCalledWith('a');
+});
+
+it('prepares a reply and passes on who asked', async () => {
+  prepare.mockResolvedValue(DRAFT);
+
+  const { status, body } = await call('POST', '/api/lea/mails/a/reply', 'investigator');
+
+  expect(status).toBe(200);
+  expect(body.data).toEqual(DRAFT);
+  expect(prepare).toHaveBeenCalledWith('a', expect.objectContaining({ userId: 'user-1', name: 'Test Officer' }));
+});
+
+it('refuses to prepare a reply for a role outside bank.config.json', async () => {
+  const { status } = await call('POST', '/api/lea/mails/a/reply', 'branch_staff');
+  expect(status).toBe(403);
+  expect(prepare).not.toHaveBeenCalled();
+});
+
+it('says why a reply cannot be prepared', async () => {
+  prepare.mockRejectedValue(Object.assign(new Error('LEA_BANK_DATABASE_URL is not set'), { status: 409, code: 'LEA_REPLY_NOT_CONFIGURED' }));
+  const { status, body } = await call('POST', '/api/lea/mails/a/reply', 'aml_central');
+  expect(status).toBe(409);
+  expect(body.error).toMatchObject({ code: 'LEA_REPLY_NOT_CONFIGURED', message: 'LEA_BANK_DATABASE_URL is not set' });
+});
+
+it('downloads a reply file as an attachment', async () => {
+  openReply.mockResolvedValue({ stream: Readable.from([Buffer.from('xlsx-bytes')]), fileName: 'Statement ACC-1.xlsx', contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+
+  const res = await fetch(`${base}/api/lea/mails/a/reply/files/of1`, { headers: { Authorization: `Bearer ${token('aml_central')}` } });
+
+  expect(res.status).toBe(200);
+  expect(await res.text()).toBe('xlsx-bytes');
+  expect(res.headers.get('content-disposition')).toBe(`attachment; filename="Statement ACC-1.xlsx"; filename*=UTF-8''${encodeURIComponent('Statement ACC-1.xlsx')}`);
+  expect(res.headers.get('cache-control')).toBe('no-store');
+  expect(openReply).toHaveBeenCalledWith('a', 'of1', expect.objectContaining({ userId: 'user-1' }));
 });
 
 it('/inbox/check says the reader is off when LEA_INBOX_ENABLED is not true', async () => {

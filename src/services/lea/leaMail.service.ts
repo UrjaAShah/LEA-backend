@@ -5,7 +5,7 @@ import { Prisma, type LeaIncomingMail, type LeaIncomingMailFile } from '@prisma/
 import { db } from '../../config/database';
 import { env } from '../../config/env';
 import logger from '../../config/logger';
-import type { LeaMail, LeaMailFile, LeaMailSummary } from '../../types/lea';
+import type { LeaMail, LeaMailFile, LeaMailSummary, LeaThreadMail } from '../../types/lea';
 import { getLeaMailClassifier, type LeaMailClassifier, type LeaMailVerdict } from './classifier';
 import { currentFileStore, getFileStore, type StoredFile } from './fileStore';
 import { INCOMING_FOLDER } from './storageLayout';
@@ -304,27 +304,82 @@ const fileDto = (f: LeaIncomingMailFile): LeaMailFile => ({
   status: f.storageStatus,
 });
 
+// ── threads ─────────────────────────────────────────────────────
+// A reminder or follow-up lists the Message-IDs it follows up (References, In-Reply-To); the first
+// one is the thread's first mail. So a thread is: the mail whose Message-ID is that root, and every
+// mail whose references include it.
+
+/** The Message-ID that identifies a mail's thread, or null when the mail has none */
+export const threadRoot = (m: { messageId: string | null; references: string[] }): string | null => m.references[0] ?? m.messageId;
+
+const summarySelect = {
+  id: true,
+  messageId: true,
+  references: true,
+  fromName: true,
+  fromEmail: true,
+  subject: true,
+  receivedAt: true,
+  replyNeeded: true,
+  noReplyReason: true,
+  reply: { select: { status: true } },
+  _count: { select: { files: { where: { position: { gt: 0 } } } } },
+} satisfies Prisma.LeaIncomingMailSelect;
+
+type SummaryRow = Prisma.LeaIncomingMailGetPayload<{ select: typeof summarySelect }>;
+
+const threadMailDto = (r: SummaryRow): LeaThreadMail => ({
+  id: r.id,
+  fromName: r.fromName,
+  fromEmail: r.fromEmail,
+  subject: r.subject,
+  receivedAt: r.receivedAt.toISOString(),
+  replyNeeded: r.replyNeeded,
+  noReplyReason: r.noReplyReason,
+  attachmentCount: r._count.files,
+  replyStatus: r.reply?.status ?? null,
+});
+
+/** The other mails of a mail's thread, oldest first */
+async function threadOf(mail: { id: string; messageId: string | null; references: string[] }): Promise<SummaryRow[]> {
+  const root = threadRoot(mail);
+  if (!root) return [];
+  return db.leaIncomingMail.findMany({
+    where: { id: { not: mail.id }, OR: [{ messageId: root }, { references: { has: root } }] },
+    orderBy: { receivedAt: 'asc' },
+    select: summarySelect,
+  });
+}
+
+/** The mails before this one in its thread (the original notice, earlier reminders), with their files: what a reply needs to read */
+export async function earlierInThread(mail: { id: string; messageId: string | null; references: string[]; receivedAt: Date }) {
+  const root = threadRoot(mail);
+  if (!root) return [];
+  return db.leaIncomingMail.findMany({
+    where: { id: { not: mail.id }, receivedAt: { lte: mail.receivedAt }, OR: [{ messageId: root }, { references: { has: root } }] },
+    orderBy: { receivedAt: 'asc' },
+    include: { files: true },
+  });
+}
+
 /** Every mail, newest first, without bodies (opening one is recorded) */
 export async function listMails(): Promise<LeaMailSummary[]> {
-  const rows = await db.leaIncomingMail.findMany({
-    orderBy: { receivedAt: 'desc' },
-    take: LIST_LIMIT,
-    select: {
-      id: true,
-      fromName: true,
-      fromEmail: true,
-      subject: true,
-      receivedAt: true,
-      replyNeeded: true,
-      noReplyReason: true,
-      _count: { select: { files: { where: { position: { gt: 0 } } } } },
-    },
+  const rows = await db.leaIncomingMail.findMany({ orderBy: { receivedAt: 'desc' }, take: LIST_LIMIT, select: summarySelect });
+  // Threads among the listed mails: how many mails each has, and which mails follow an earlier one
+  const byThread = new Map<string, SummaryRow[]>();
+  for (const r of rows) {
+    const key = threadRoot(r) ?? `id:${r.id}`;
+    byThread.set(key, [...(byThread.get(key) ?? []), r]);
+  }
+  return rows.map((r) => {
+    const thread = byThread.get(threadRoot(r) ?? `id:${r.id}`)!;
+    const followUp = thread.some((o) => o.id !== r.id && o.receivedAt < r.receivedAt);
+    return { ...threadMailDto(r), threadSize: thread.length, followUp };
   });
-  return rows.map(({ _count, receivedAt, ...r }) => ({ ...r, receivedAt: receivedAt.toISOString(), attachmentCount: _count.files }));
 }
 
 /** Records a staff step; a token naming a user that is gone (e.g. after a reseed) keeps the name only */
-async function recordUserEvent(viewer: Viewer, input: Omit<LeaAuditInput, 'actorType' | 'actorName' | 'userId' | 'ipAddress'>): Promise<void> {
+export async function recordUserEvent(viewer: Viewer, input: Omit<LeaAuditInput, 'actorType' | 'actorName' | 'userId' | 'ipAddress'>): Promise<void> {
   const step = { ...input, actorType: 'USER' as const, actorName: viewer.name, ipAddress: viewer.ip };
   try {
     await recordLeaEvent({ ...step, userId: viewer.userId });
@@ -335,12 +390,14 @@ async function recordUserEvent(viewer: Viewer, input: Omit<LeaAuditInput, 'actor
 }
 
 /** One mail with its body and files; records that the viewer opened it */
-export async function openMail(id: string, viewer: Viewer): Promise<LeaMail> {
-  const row = await db.leaIncomingMail.findUnique({ where: { id }, include: { files: { orderBy: { position: 'asc' } } } });
+/** One mail; the route adds its reply (leaReply.service) */
+export async function openMail(id: string, viewer: Viewer): Promise<Omit<LeaMail, 'reply'>> {
+  const row = await db.leaIncomingMail.findUnique({ where: { id }, include: { files: { orderBy: { position: 'asc' } }, reply: { select: { status: true } } } });
   if (!row) throw notFound('LEA mail not found', 'LEA_MAIL_NOT_FOUND');
   await recordUserEvent(viewer, { event: 'MAIL_VIEWED', incomingMailId: id });
   const original = row.files.find((f) => f.position === 0);
   const attachments = row.files.filter((f) => f.position > 0);
+  const thread = await threadOf(row);
   return {
     id: row.id,
     fromName: row.fromName,
@@ -350,12 +407,16 @@ export async function openMail(id: string, viewer: Viewer): Promise<LeaMail> {
     replyNeeded: row.replyNeeded,
     noReplyReason: row.noReplyReason,
     attachmentCount: attachments.length,
+    replyStatus: row.reply?.status ?? null,
+    threadSize: thread.length + 1,
+    followUp: thread.some((t) => t.receivedAt < row.receivedAt),
     to: row.to,
     cc: row.cc,
     body: row.body,
     classifierReason: row.classifierReason,
     original: original ? fileDto(original) : null,
     attachments: attachments.map(fileDto),
+    thread: thread.map(threadMailDto),
   };
 }
 

@@ -19,6 +19,7 @@ export interface ParsedAttachment {
 
 export interface ParsedLeaMail {
   messageId: string;
+  /** Message-IDs this mail follows up: the References header, plus In-Reply-To when not already in it */
   references: string[];
   fromName: string;
   fromEmail: string;
@@ -57,7 +58,9 @@ function rawHeaders(lines: ReadonlyArray<{ key: string; line: string }>): MailHe
 export async function parseLeaMail(source: Buffer, arrivedAt?: Date): Promise<ParsedLeaMail> {
   const mail = await simpleParser(source, { skipImageLinks: true, skipTextToHtml: true, skipTextLinks: true });
   const sender = mail.from?.value[0];
-  const references = mail.references ? (Array.isArray(mail.references) ? mail.references : [mail.references]) : [];
+  const references = mail.references ? (Array.isArray(mail.references) ? [...mail.references] : [mail.references]) : [];
+  // Some mail programs send only In-Reply-To; it still links the mail to its thread
+  if (mail.inReplyTo && !references.some((r) => clean(r) === clean(mail.inReplyTo!))) references.push(mail.inReplyTo);
   const messageId = mail.messageId
     // Without a Message-ID the content hash keeps the mail from being taken twice
     ?? `<sha256-${crypto.createHash('sha256').update(source).digest('hex')}@lea.eyoris.missing>`;

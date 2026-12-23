@@ -231,11 +231,13 @@ it('screenPending retries Not checked mails from the last 24 hours, using the st
 describe('what the desk sees', () => {
   it('lists every mail newest first, without bodies', async () => {
     mails.findMany.mockResolvedValue([
-      { id: 'a', fromName: 'x', fromEmail: 'x@p.example', subject: 's', receivedAt: new Date('2026-12-10T05:50:00Z'), replyNeeded: false, noReplyReason: 'SPAM', _count: { files: 2 } },
+      { id: 'a', messageId: '<a@p>', references: [], fromName: 'x', fromEmail: 'x@p.example', subject: 's', receivedAt: new Date('2026-12-10T05:50:00Z'), replyNeeded: false, noReplyReason: 'SPAM', _count: { files: 2 } },
+      { id: 'b', messageId: '<b@police>', references: [], fromName: 'y', fromEmail: 'y@police.example', subject: 't', receivedAt: new Date('2026-12-09T05:50:00Z'), replyNeeded: true, noReplyReason: null, reply: { status: 'DRAFT' }, _count: { files: 0 } },
     ]);
 
     await expect(listMails()).resolves.toEqual([
-      { id: 'a', fromName: 'x', fromEmail: 'x@p.example', subject: 's', receivedAt: '2026-12-10T05:50:00.000Z', replyNeeded: false, noReplyReason: 'SPAM', attachmentCount: 2 },
+      { id: 'a', fromName: 'x', fromEmail: 'x@p.example', subject: 's', receivedAt: '2026-12-10T05:50:00.000Z', replyNeeded: false, noReplyReason: 'SPAM', attachmentCount: 2, replyStatus: null, threadSize: 1, followUp: false },
+      { id: 'b', fromName: 'y', fromEmail: 'y@police.example', subject: 't', receivedAt: '2026-12-09T05:50:00.000Z', replyNeeded: true, noReplyReason: null, attachmentCount: 0, replyStatus: 'DRAFT', threadSize: 1, followUp: false },
     ]);
     const query = mails.findMany.mock.calls[0][0];
     expect(query.where).toBeUndefined();
@@ -243,7 +245,40 @@ describe('what the desk sees', () => {
     expect(query.select.body).toBeUndefined();
   });
 
+  it('groups a notice and its reminders into one thread', async () => {
+    const row = (id: string, messageId: string | null, references: string[], day: number) => ({ id, messageId, references, fromName: 'x', fromEmail: 'x@police.example', subject: id, receivedAt: new Date(`2026-12-${String(day).padStart(2, "0")}T05:00:00Z`), replyNeeded: true, noReplyReason: null, _count: { files: 0 } });
+    mails.findMany.mockResolvedValue([
+      row('reminder-2', '<r2@police>', ['<notice@police>', '<r1@police>'], 20),
+      row('other', '<other@police>', [], 15),
+      row('reminder-1', '<r1@police>', ['<notice@police>'], 12),
+      row('notice', '<notice@police>', [], 10),
+      row('no-id', null, [], 9),
+    ]);
+
+    const list = await listMails();
+
+    expect(list.map((m) => [m.id, m.threadSize, m.followUp])).toEqual([
+      ['reminder-2', 3, true], ['other', 1, false], ['reminder-1', 3, true], ['notice', 3, false], ['no-id', 1, false],
+    ]);
+  });
+
+  it('opening a mail lists the other mails of its thread, without their bodies', async () => {
+    mails.findUnique.mockReset().mockResolvedValue({ ...ROW, messageId: '<r1@police>', references: ['<notice@police>'], files: [] });
+    mails.findMany.mockResolvedValue([
+      { id: 'notice', messageId: '<notice@police>', references: [], fromName: 'Insp. X', fromEmail: 'x@police.example', subject: 'Notice', receivedAt: new Date('2026-12-01T05:00:00Z'), replyNeeded: true, noReplyReason: null, reply: { status: 'DRAFT' }, _count: { files: 1 } },
+    ]);
+
+    const mail = await openMail('mail-1', VIEWER);
+
+    expect(mails.findMany.mock.calls[0][0].where).toEqual({ id: { not: 'mail-1' }, OR: [{ messageId: '<notice@police>' }, { references: { has: '<notice@police>' } }] });
+    expect(mail.thread).toEqual([{ id: 'notice', fromName: 'Insp. X', fromEmail: 'x@police.example', subject: 'Notice', receivedAt: '2026-12-01T05:00:00.000Z', replyNeeded: true, noReplyReason: null, attachmentCount: 1, replyStatus: 'DRAFT' }]);
+    expect(mail).toMatchObject({ threadSize: 2, followUp: true });
+    expect(mail.thread[0]).not.toHaveProperty('body');
+    expect(record).toHaveBeenCalledTimes(1); // only the mail opened is recorded as viewed
+  });
+
   it('opening a mail returns its body and files, and records who opened it', async () => {
+    mails.findMany.mockResolvedValue([]);
     mails.findUnique.mockReset().mockResolvedValue({
       ...ROW, replyNeeded: true, classifierReason: 'Police notice.',
       files: [fileRow({}), fileRow({ id: 'f1', position: 1, fileName: 'notice.pdf', contentType: 'application/pdf', sizeBytes: 15 })],
@@ -263,6 +298,7 @@ describe('what the desk sees', () => {
 
   it('keeps the name when the token names a user that is gone', async () => {
     mails.findUnique.mockReset().mockResolvedValue({ ...ROW, files: [] });
+    mails.findMany.mockResolvedValue([]);
     record
       .mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('Foreign key constraint failed', { code: 'P2003', clientVersion: '5.22.0' }))
       .mockResolvedValueOnce('event-id');
